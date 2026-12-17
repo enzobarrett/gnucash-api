@@ -6,13 +6,15 @@
     "dev": "tsx watch --env-file=.env src/server.ts",
     "build": "tsup",
     "start": "node --env-file=.env dist/server.js",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "migrate": "node --env-file=.env ./node_modules/.bin/node-pg-migrate up"
   },
   "dependencies": {
     "fastify": "^5.2.0"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",
+    "node-pg-migrate": "^9.0.1",
     "tsup": "^8.3.5",
     "tsx": "^4.19.2",
     "typescript": "^5.7.2"
