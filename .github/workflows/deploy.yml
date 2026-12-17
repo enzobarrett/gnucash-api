@@ -14,6 +14,8 @@ jobs:
         run: npm ci
       - name: Generate build
         run: npm run build
+      - name: Copy Migrations
+        run: cp -r migrations dist/migrations
       # Share artifact inside workflow
       - name: Share artifact inside workflow
         uses: actions/upload-artifact@v4
@@ -35,7 +37,7 @@ jobs:
       - name: rsync-deploy
         uses: burnett01/rsync-deployments@7.0.1
         with:
-          switches: -avzr --delete
+          switches: -avzr --delete --exclude='.env'
           path: react-github-actions-build/
           remote_path: .
           remote_host: ${{ secrets.DEPLOY_HOST }}
