@@ -14,6 +14,7 @@
   },
   "devDependencies": {
     "@types/node": "^22.10.0",
+    "@types/pg": "^8.23.1",
     "node-pg-migrate": "^9.0.1",
     "tsup": "^8.3.5",
     "tsx": "^4.19.2",
