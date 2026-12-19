@@ -4,6 +4,8 @@ import type { QueuedTx, TxQueue } from './queue.js';
 
 export interface FlushResult {
     inserted: number;
+    updated: number;
+    removed: number;
     queued: number;
     locked_dbs: string[];
 }
@@ -59,7 +61,7 @@ export class GnucashWriter {
     async flush(queue: TxQueue): Promise<FlushResult> {
         const pending = await queue.getPending();
         if (pending.length === 0) {
-            return { inserted: 0, queued: 0, locked_dbs: [] };
+            return { inserted: 0, updated: 0, removed: 0, queued: 0, locked_dbs: [] };
         }
 
         const byDb = new Map<string, QueuedTx[]>();
@@ -70,6 +72,8 @@ export class GnucashWriter {
         }
 
         let totalInserted = 0;
+        let totalUpdated = 0;
+        let totalRemoved = 0;
         let totalQueued = 0;
         const lockedDbs: string[] = [];
 
@@ -77,7 +81,6 @@ export class GnucashWriter {
             const client = await this.getPool(dbName).connect();
 
             try {
-                // 1. Check gnclock before reading or writing
                 const lockRes = await client.query<{ count: string }>(
                     'SELECT COUNT(*)::text AS count FROM gnclock'
                 );
@@ -87,7 +90,6 @@ export class GnucashWriter {
                     continue;
                 }
 
-                // 2. Read-only lookups & validation (outside BEGIN/try so no rollback is needed)
                 const usdRes = await client.query<{ guid: string }>(
                     "SELECT guid FROM commodities WHERE mnemonic = 'USD' LIMIT 1"
                 );
@@ -109,19 +111,52 @@ export class GnucashWriter {
                     }
                 }
 
-                // 3. Atomic write transaction
-                const syncedIds: string[] = [];
+                const syncedEntries: Array<{ external_id: string; tx_guid: string | null }> = [];
+                const deletedExternalIds: string[] = [];
+
                 await client.query('BEGIN');
                 try {
                     for (const tx of items) {
                         const amountCents = BigInt(tx.amount_cents);
+
+                        // 1. Tombstone delete (previously synced, now amount_cents === 0)
+                        if (amountCents === 0n && tx.gnucash_tx_guid) {
+                            await client.query('DELETE FROM splits WHERE tx_guid = $1', [tx.gnucash_tx_guid]);
+                            await client.query('DELETE FROM transactions WHERE guid = $1', [tx.gnucash_tx_guid]);
+                            deletedExternalIds.push(tx.external_id);
+                            totalRemoved++;
+                            continue;
+                        }
+
                         if (amountCents === 0n) {
-                            syncedIds.push(tx.external_id);
+                            syncedEntries.push({ external_id: tx.external_id, tx_guid: null });
                             continue;
                         }
 
                         const targetGuid = accountMap.get(tx.account_path)!;
                         const offsetGuid = amountCents > 0n ? incomeGuid : expenseGuid;
+
+                        // 2. Update existing transaction in GnuCash
+                        if (tx.gnucash_tx_guid) {
+                            await client.query(
+                                'UPDATE transactions SET post_date = $2::timestamp, description = $3 WHERE guid = $1',
+                                [tx.gnucash_tx_guid, `${tx.tx_date} 10:59:00`, tx.description]
+                            );
+                            await client.query(
+                                'UPDATE splits SET value_num = $3, quantity_num = $3 WHERE tx_guid = $1 AND account_guid = $2',
+                                [tx.gnucash_tx_guid, targetGuid, amountCents.toString()]
+                            );
+                            await client.query(
+                                'UPDATE splits SET value_num = $3, quantity_num = $3 WHERE tx_guid = $1 AND account_guid != $2',
+                                [tx.gnucash_tx_guid, targetGuid, (-amountCents).toString()]
+                            );
+
+                            syncedEntries.push({ external_id: tx.external_id, tx_guid: tx.gnucash_tx_guid });
+                            totalUpdated++;
+                            continue;
+                        }
+
+                        // 3. Insert new transaction into GnuCash
                         const txGuid = randomUUID().replace(/-/g, '');
                         const postDate = `${tx.tx_date} 10:59:00`;
 
@@ -131,7 +166,6 @@ export class GnucashWriter {
                             [txGuid, usdGuid, postDate, tx.description]
                         );
 
-                        // Split 1: Target checking/asset/credit account
                         await client.query(
                             `INSERT INTO splits (
                 guid, tx_guid, account_guid, memo, action, reconcile_state, reconcile_date,
@@ -140,7 +174,6 @@ export class GnucashWriter {
                             [randomUUID().replace(/-/g, ''), txGuid, targetGuid, amountCents.toString()]
                         );
 
-                        // Split 2: Offsetting template account (Income:Uncategorized or Expenses:Uncategorized)
                         await client.query(
                             `INSERT INTO splits (
                 guid, tx_guid, account_guid, memo, action, reconcile_state, reconcile_date,
@@ -149,7 +182,7 @@ export class GnucashWriter {
                             [randomUUID().replace(/-/g, ''), txGuid, offsetGuid, (-amountCents).toString()]
                         );
 
-                        syncedIds.push(tx.external_id);
+                        syncedEntries.push({ external_id: tx.external_id, tx_guid: txGuid });
                         totalInserted++;
                     }
                     await client.query('COMMIT');
@@ -158,13 +191,22 @@ export class GnucashWriter {
                     throw err;
                 }
 
-                await queue.markSynced(syncedIds);
+                await queue.markSyncedWithGuids(syncedEntries);
+                for (const extId of deletedExternalIds) {
+                    await queue.deleteRow(extId);
+                }
             } finally {
                 client.release();
             }
         }
 
-        return { inserted: totalInserted, queued: totalQueued, locked_dbs: lockedDbs };
+        return {
+            inserted: totalInserted,
+            updated: totalUpdated,
+            removed: totalRemoved,
+            queued: totalQueued,
+            locked_dbs: lockedDbs,
+        };
     }
 
     async getLockedDatabases(queue: TxQueue): Promise<string[]> {
@@ -187,6 +229,33 @@ export class GnucashWriter {
         }
 
         return lockedDbs;
+    }
+
+    async validateDatabases(dbNames: string[]): Promise<string[]> {
+        const unique = [...new Set(dbNames)];
+        const invalid: string[] = [];
+
+        for (const dbName of unique) {
+            if (!/^[a-zA-Z0-9_-]+$/.test(dbName)) {
+                invalid.push(dbName);
+                continue;
+            }
+
+            const adminPool = new Pool({ ...this.baseConfig, database: 'postgres' });
+            try {
+                const { rows } = await adminPool.query(
+                    'SELECT 1 FROM pg_database WHERE datname = $1 AND datistemplate = false',
+                    [dbName]
+                );
+                if (rows.length === 0) {
+                    invalid.push(dbName);
+                }
+            } finally {
+                await adminPool.end();
+            }
+        }
+
+        return invalid;
     }
 
     async close(): Promise<void> {
